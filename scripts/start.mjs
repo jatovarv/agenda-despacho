@@ -12,10 +12,10 @@ process.env.HOSTNAME = '0.0.0.0';
 if (!process.env.APP_ORIGIN) throw new Error('Configura APP_ORIGIN en .env. Ejemplo: http://192.168.1.20:3000');
 const origin = new URL(process.env.APP_ORIGIN);
 if (!['http:','https:'].includes(origin.protocol) || origin.origin !== process.env.APP_ORIGIN) throw new Error('APP_ORIGIN debe ser una dirección sin ruta ni barra final.');
-const {openDatabase,setupCode}=await import('../src/db/sqlite.mjs');
-openDatabase();setupCode();
+const {openDatabase}=await import('../src/db/sqlite.mjs');
+openDatabase();
 // The application can reuse the process-wide initialized SQLite connection.
 const server=existsSync('server.js')?resolve('server.js'):resolve('.next/standalone/server.js');
 if (!existsSync(server)) throw new Error('Primero compila la aplicación con npm run build.');
-console.log(`Agenda del despacho: ${origin.origin}`);
+console.log(`Agenda del despacho: ${origin.origin} (sin login; usuario único ADMIN / admin)`);
 await import(pathToFileURL(server).href);

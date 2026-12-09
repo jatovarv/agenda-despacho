@@ -4,4 +4,3 @@ export function appOrigin(req: Request) {
   if (process.env.NODE_ENV === 'production') throw new Error('Configura APP_ORIGIN para el servidor.');
   return new URL(req.url).origin;
 }
-export function secureCookie(req: Request) { return appOrigin(req).startsWith('https://'); }

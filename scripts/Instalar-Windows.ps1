@@ -27,8 +27,9 @@ if (-not (Test-Path '.env')) {
 Write-Host 'Compilando e iniciando la agenda. La primera vez requiere acceso a Internet para descargar dependencias.'
 Run-Docker -DockerArgs @('compose','up','-d','--build','--wait','--wait-timeout','180')
 Write-Host ''
+Run-Docker -DockerArgs @('compose','exec','-T','agenda','node','scripts/setup-code.mjs')
 $OriginLine = Get-Content '.env' | Where-Object { $_ -match '^APP_ORIGIN=' } | Select-Object -First 1
 $Origin = $OriginLine.Substring(11)
 Write-Host "`nAgenda disponible en: $Origin"
-Write-Host 'Abre esa direccion: no requiere login (usuario unico ADMIN / admin).'
+Write-Host 'Abre esa direccion y crea la cuenta de Direccion con el codigo mostrado arriba.'
 Write-Host 'Usa la misma direccion en los equipos de la oficina. Si no conecta, revisa el puerto del firewall segun la guia.'

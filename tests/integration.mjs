@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 const base=process.env.DESK_TEST_URL||'http://127.0.0.1:3187';
 assert(['localhost','127.0.0.1'].includes(new URL(base).hostname),'Solo se ejecuta contra la base local de pruebas');
-let checks=0;
-async function call(body,audit=false){const r=await fetch(base+'/api/desk'+(audit?'?audit=1':''),{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});const data=await r.json();return {status:r.status,...data};}
+let cookie='';let checks=0;
+async function call(body,c=cookie,audit=false){const r=await fetch(base+'/api/desk'+(audit?'?audit=1':''),{method:body?'POST':'GET',headers:{'Content-Type':'application/json',...(c?{Cookie:c}:{})},...(body?{body:JSON.stringify(body)}:{})});const data=await r.json();if(r.headers.get('set-cookie'))cookie=r.headers.get('set-cookie').split(';')[0];return {status:r.status,...data};}
 function check(v,label){assert(v,label);checks++;console.log('PASS',label);}
-const initial=await call();
-check(initial.status===200&&initial.user?.username==='ADMIN'&&['ceo','admin'].includes(initial.user.role),'acceso directo sin login como ADMIN');
-check(!initial.setup&&!initial.login,'no se solicita configuración inicial ni login');
-const loginGone=await call({action:'login',username:'ADMIN',password:'admin'});check(loginGone.status===400,'las acciones de login ya no existen');
-const originRejected=await fetch(base+'/api/desk',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://externo.invalid'},body:JSON.stringify({action:'print',entity:'origen externo',format:'PDF'})});check(originRejected.status===403,'rechaza origen externo');
-const originAccepted=await fetch(base+'/api/desk',{method:'POST',headers:{'Content-Type':'application/json',Origin:process.env.APP_ORIGIN||base},body:JSON.stringify({action:'print',entity:'prueba de origen',format:'PDF'})});check(originAccepted.status===200,'acepta dirección configurada detrás de proxy');
-let d=await call();check(d.settings.open==='08:00'&&d.settings.close==='17:30'&&d.settings.duration===60,'horario 08:00–17:30 y duración 60');check(d.operations.length===44,'44 operaciones del catálogo');
+const initial=await call();let login;
+if(initial.setup){const rejected=await call({action:'setup',setupCode:'invalid',name:'Intruso',username:'BAD_SETUP',password:'Should-not-create-2026!'});check(rejected.status===403,'instalación protegida con código del servidor');}
+if(initial.setup)login=await call({action:'setup',setupCode:process.env.SETUP_CODE,name:'Dirección de prueba',username:'QA_ADMIN',password:'Local-QA-only-2026!'});
+else login=await call({action:'login',username:'QA_ADMIN',password:'Local-QA-only-2026!'});
+check(login.status===200,'login / configuración inicial');
+const originRejected=await fetch(base+'/api/desk',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://externo.invalid',Cookie:cookie},body:JSON.stringify({action:'logout'})});check(originRejected.status===403,'rechaza origen externo');
+const originAccepted=await fetch(base+'/api/desk',{method:'POST',headers:{'Content-Type':'application/json',Origin:process.env.APP_ORIGIN||base,Cookie:cookie},body:JSON.stringify({action:'print',entity:'prueba de origen',format:'PDF'})});check(originAccepted.status===200,'acepta dirección configurada detrás de proxy');
+const adminCookie=cookie;let d=await call();check(d.settings.open==='08:00'&&d.settings.close==='17:30'&&d.settings.duration===60,'horario 08:00–17:30 y duración 60');check(d.operations.length===44,'44 operaciones del catálogo');
 const last=[new Date().toISOString().slice(0,10),...d.bookings.map(b=>b.date)].sort().at(-1);const dt=new Date(Date.parse(last+'T12:00:00Z')+86400e3).toISOString().slice(0,10),run=Date.now();const make=(n,time='10:00')=>({action:'booking',client:`Prueba ${run}-${n}`,attendee:d.user.id,date:dt,time,duration:60,people:4,operationIds:d.operations.slice(0,2).map(o=>o.id)});
 const reservations=await Promise.all(Array.from({length:6},(_,i)=>call(make(i))));const accepted=reservations.filter(r=>r.booking?.status==='confirmed');check(accepted.length===5,'cinco reservas concurrentes y ninguna doble asignación');check(new Set(accepted.map(r=>r.booking.room)).size===5,'cada reserva simultánea ocupa una sala distinta');const conflict=reservations.find(r=>r.conflict);check(conflict?.alternatives.length===4,'sin disponibilidad ofrece 4 alternativas');
 // Las cinco salas ya están ocupadas: la atención externa debe confirmarse igual.
@@ -48,14 +49,19 @@ const released=await call({action:'block',room:officeCopy.room,date:dt,start:'14
 check(released.ok,'se puede bloquear la sala que dejó libre una cita externa');
 const backInside=await call({...toOutside.booking,action:'booking',outsideOffice:false,expectedUpdatedAt:toOutside.booking.updatedAt});
 check(backInside.booking?.room&&backInside.booking.room!==officeCopy.room&&!backInside.booking.outsideOffice,'volver a oficina evita el bloqueo y asigna otra sala');
-const conversionLogs=await call(undefined,true);
+const conversionLogs=await call(undefined,adminCookie,true);
 check(conversionLogs.audit.some(a=>a.action==='REAGENDAR CITA'&&a.before&&a.after&&JSON.parse(a.before).id===officeCopy.id&&JSON.parse(a.after).outsideOffice===true&&JSON.parse(a.after).room===null),'auditoría conserva cambio a externa y sala anterior');
 // El dato debe sobrevivir a otra petición y estar en la exportación completa.
 const externalSnapshot=await call();check(externalSnapshot.bookings.find(b=>b.id===external.booking.id)?.outsideOffice===true,'atención externa persiste en agenda');
-const noAttendee=await call({...make('sin-atiende','16:00'),attendee:undefined});check(noAttendee.booking?.attendee===d.user.id,'sin persona indicada, atiende ADMIN');
-const userActions=await call({action:'users',team:'team-admin',names:'OTRO'});check(userActions.status===400,'no se pueden crear más usuarios');
-const logs=await call(undefined,true);check(logs.audit.some(a=>a.action==='REAGENDAR CITA'&&a.before&&a.after),'auditoría guarda antes y después');
-const exportResponse=await fetch(base+'/api/desk?export=1',{});const exported=await exportResponse.json();check(exportResponse.status===200&&exported.audit.length>0&&exported.bookings.length>0,'exportación consistente de registros y auditoría');
+const batchUsers=await call({action:'users',team:'team-16',names:`QA_${run}`});check(batchUsers.credentials?.length===1,'alta de usuario con contraseña temporal');const credentials=batchUsers.credentials[0];
+let staff=await call({action:'login',...credentials});check(staff.user?.mustChange,'primer acceso exige cambiar contraseña');const staffCookie=cookie;const forced=await call(undefined,staffCookie);check(forced.user.mustChange&&!forced.bookings,'cuenta temporal no recibe datos de agenda');
+await call({action:'password',current:credentials.password,password:'New-local-QA-2026!'},staffCookie);const forbidden=await call({action:'block',room:'barra',date:dt,start:'15:00',end:'16:00',reason:'No autorizado'},staffCookie);check(forbidden.status===403,'rol Equipo no puede bloquear salas');const auditForbidden=await call(undefined,staffCookie,true);check(auditForbidden.status===403,'auditoría reservada a Admin/CEO');
+const crossTeamExternal=await call({...externalEdit.booking,action:'booking',expectedUpdatedAt:externalEdit.booking.updatedAt},staffCookie);
+check(crossTeamExternal.status===403,'una cita externa respeta permisos de equipo');
+const crossTeam=await call({action:'status',id:edited.booking.id,status:'cancelled',reason:'No autorizado'},staffCookie);check(crossTeam.status===403,'restricción de edición por equipo');
+const logs=await call(undefined,adminCookie,true);check(logs.audit.some(a=>a.action==='REAGENDAR CITA'&&a.before&&a.after),'auditoría guarda antes y después');check(!JSON.stringify(logs.audit).includes(credentials.password),'auditoría no expone contraseñas temporales');
+const anon=await call(undefined,'');check(anon.status===401&&!anon.bookings,'API privada sin sesión');
+const exportResponse=await fetch(base+'/api/desk?export=1',{headers:{Cookie:adminCookie}});const exported=await exportResponse.json();check(exportResponse.status===200&&exported.audit.length>0&&exported.bookings.length>0,'exportación consistente de registros y auditoría');
 check(exported.bookings.some(b=>b.id===external.booking.id&&b.outsideOffice&&b.room===null),'exportación de API incluye cita externa sin sala');
-const data=await call();const numbers=data.bookings.map(b=>b.folio);check(new Set(numbers).size===numbers.length,'folios únicos');
+const data=await call(undefined,adminCookie);const numbers=data.bookings.map(b=>b.folio);check(new Set(numbers).size===numbers.length,'folios únicos');
 console.log(`RESULTADO: ${checks} comprobaciones correctas. Datos exclusivamente locales.`);

@@ -1,7 +1,7 @@
 import { DatabaseSync, backup } from 'node:sqlite';
-import { mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export const dataDirectory = resolve(process.env.DATA_DIR || './data');
 export const databasePath = join(dataDirectory, 'agenda.sqlite');
@@ -34,6 +34,21 @@ export function openDatabase() {
   return database;
 }
 
+export function setupCode() {
+  mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
+  const path = join(dataDirectory, '.setup-code');
+  if (!existsSync(path)) {
+    try { writeFileSync(path, randomBytes(24).toString('hex'), { mode: 0o600, flag: 'wx' }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+  }
+  return readFileSync(path, 'utf8').trim();
+}
+export function validSetupCode(input) {
+  if (typeof input !== 'string') return false;
+  const expected = Buffer.from(setupCode());
+  const actual = Buffer.from(input.trim());
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
 export async function backupDatabase(destination) {
   const path = resolve(destination);
   if (path === databasePath || existsSync(path)) throw new Error('El destino ya existe. Elige un archivo nuevo.');

@@ -1,41 +1,18 @@
 import {db} from '@/db/raw';
-import {appOrigin} from '@/lib/server-config';
+import {validSetupCode} from '@/db/sqlite.mjs';
+import {appOrigin,secureCookie} from '@/lib/server-config';
 export const runtime='nodejs';
 import {CATALOG,DEFAULT_SETTINGS,ROOMS,minutes,today,localNow,assignRoom,alternatives} from '@/lib/catalog';
-import {hashPassword,safeUser} from '@/lib/auth';
+import {digest,hashPassword,verifyPassword,token,safeUser} from '@/lib/auth';
 export const dynamic='force-dynamic';
 const json=(v:any,status=200,headers:any={})=>Response.json(v,{status,headers:{'Cache-Control':'no-store',...headers}});
 const fail=(message:string,status=400):never=>{throw Object.assign(new Error(message),{status});};
 const clean=(s:any,max=180)=>typeof s==='string'?s.trim().slice(0,max):'';
 const id=()=>crypto.randomUUID();
 const elevated=(u:any)=>['admin','ceo'].includes(u.role);
-// Modo sin acceso: un único usuario administrador (ADMIN / admin) se crea automáticamente
-// y todas las peticiones se ejecutan en su nombre. No hay login ni sesiones.
-const ADMIN_USERNAME='ADMIN';
-const ADMIN_PASSWORD='admin';
-let adminReady:Promise<any>|null=null;
-async function createAdmin(){
- const existing=await db().prepare('SELECT * FROM users WHERE username=?').bind(ADMIN_USERNAME).first<any>();
- if(existing){if(!existing.active||!elevated(existing))await db().prepare("UPDATE users SET active=1,role='ceo',must_change=0 WHERE id=?").bind(existing.id).run();return {...existing,active:1,role:elevated(existing)?existing.role:'ceo',must_change:0};}
- const u={id:id(),username:ADMIN_USERNAME,name:'Administrador',team:'team-admin',role:'ceo',active:1,must_change:0};
- const fresh=!(await db().prepare('SELECT count(*) n FROM records').first<any>()).n;
- const hash=await hashPassword(ADMIN_PASSWORD);
- await db().batch([
-  db().prepare('INSERT OR IGNORE INTO revision(id,value) VALUES(1,1)'),
-  db().prepare('INSERT OR IGNORE INTO users(id,username,name,team,role,hash,active,must_change) VALUES(?,?,?,?,?,?,1,0)').bind(u.id,u.username,u.name,u.team,u.role,hash),
-  db().prepare('INSERT OR IGNORE INTO records(id,kind,data) VALUES(?,?,?)').bind('team-admin','team',JSON.stringify({id:'team-admin',name:'Dirección'})),
-  ...(fresh?[record('settings',{id:'settings',...DEFAULT_SETTINGS}),...CATALOG.map(o=>record('operation',o))]:[]),
-  audit(ADMIN_USERNAME,'CONFIGURACIÓN INICIAL','despacho',null,{user:safeUser(u),operations:fresh?CATALOG.length:0})]);
- return db().prepare('SELECT * FROM users WHERE username=?').bind(ADMIN_USERNAME).first<any>();
-}
-async function current(){
- if(!adminReady)adminReady=createAdmin().catch(e=>{adminReady=null;throw e;});
- const u=await adminReady;
- const live=await db().prepare('SELECT * FROM users WHERE id=? AND active=1').bind(u.id).first<any>();
- if(live)return live;
- adminReady=null;return current();
-}
 const requireAdmin=(u:any)=>{if(!elevated(u))fail('Esta acción requiere CEO o Admin.',403);};
+const cookie=(req:Request)=>req.headers.get('cookie')?.split(';').map(x=>x.trim()).find(x=>x.startsWith('desk_session='))?.slice(13)||'';
+async function current(req:Request){const t=cookie(req);if(!t)return null;return db().prepare('SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token=? AND s.expires>? AND u.active=1').bind(await digest(t),Date.now()).first<any>();}
 async function snapshot(includeAudit=false){
  const result=await db().batch([db().prepare('SELECT value FROM revision WHERE id=1'),db().prepare('SELECT * FROM records'),db().prepare('SELECT id,username,name,team,role,active,must_change FROM users'),...(includeAudit?[db().prepare('SELECT * FROM audit ORDER BY id DESC')]:[])]);
  const records=result[1].results.map((r:any)=>({...JSON.parse(r.data),id:r.id,kind:r.kind}));
@@ -62,8 +39,11 @@ function validateBooking(b:any,s:any,allowPast=false){
  if(!Array.isArray(b.operationIds)||!b.operationIds.length||b.operationIds.length>100)fail('Selecciona al menos una operación.');
  if(b.operationIds.some((x:any)=>!s.operations.some((o:any)=>o.id===x&&o.active)))fail('Una operación ya no está activa. Revisa la selección.');
 }
+async function sessionResponse(req:Request,u:any){const t=token();await db().batch([db().prepare('DELETE FROM sessions WHERE expires<?').bind(Date.now()),db().prepare('INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)').bind(await digest(t),u.id,Date.now()+8*3600e3)]);return json({user:safeUser(u)},200,{'Set-Cookie':`desk_session=${t}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${secureCookie(req)?'; Secure':''}`});}
 export async function GET(req:Request){try{
- const u=await current();
+ const count=await db().prepare('SELECT count(*) n FROM users').first<any>();if(!count.n)return json({setup:true});
+ const u=await current(req);if(!u)return json({login:true},401);
+ if(u.must_change)return json({user:safeUser(u)});
  const exporting=new URL(req.url).searchParams.get('export')==='1';if(exporting)requireAdmin(u);
  const s=await snapshot(exporting);
  if(new URL(req.url).searchParams.get('audit')==='1'){requireAdmin(u);const logs=await db().prepare('SELECT * FROM audit ORDER BY id DESC').all();return json({audit:logs.results});}
@@ -73,17 +53,34 @@ export async function POST(req:Request){try{
  if(req.headers.get('origin')&&req.headers.get('origin')!==appOrigin(req))fail('Origen no autorizado.',403);
  if(!req.headers.get('content-type')?.includes('application/json'))fail('Formato no válido.',415);
  const raw=await req.text();if(raw.length>60000)fail('Solicitud demasiado grande.',413);const b=JSON.parse(raw),action=clean(b.action,40);
- const u=await current();
+ if(action==='setup'){
+ if(!validSetupCode(b.setupCode))fail('Código de instalación incorrecto. Solicítalo al administrador del servidor.',403);
+ if((await db().prepare('SELECT count(*) n FROM users').first<any>()).n)fail('La configuración inicial ya se completó.',409);
+ const username=clean(b.username).toUpperCase(),name=clean(b.name);if(!/^[A-Z0-9._-]{2,30}$/.test(username)||!name||typeof b.password!=='string'||b.password.length<12||b.password.length>200)fail('Indica nombre, usuario de 2 a 30 caracteres y contraseña de al menos 12 caracteres.');
+ const u={id:id(),username,name,team:'team-admin',role:'ceo',active:1,must_change:0};
+ await db().batch([db().prepare('INSERT INTO revision(id,value) VALUES(1,1)'),db().prepare('INSERT INTO users(id,username,name,team,role,hash,active,must_change) VALUES(?,?,?,?,?,?,1,0)').bind(u.id,username,name,u.team,u.role,await hashPassword(b.password)),record('team',{id:'team-admin',name:'Dirección'}),record('team',{id:'team-16',name:'Equipo 16'}),record('settings',{id:'settings',...DEFAULT_SETTINGS}),...CATALOG.map(o=>record('operation',o)),audit(username,'CONFIGURACIÓN INICIAL','despacho',null,{user:safeUser(u),operations:CATALOG.length})]);return sessionResponse(req,u);
+ }
+ if(action==='login'){
+ const username=clean(b.username).toUpperCase(),key=await digest(username);
+ const at=await db().prepare('SELECT * FROM attempts WHERE key=?').bind(key).first<any>();if(at&&at.until>Date.now()&&at.count>=8)fail('Demasiados intentos. Intenta en 15 minutos.',429);
+ const u=await db().prepare('SELECT * FROM users WHERE username=? AND active=1').bind(username).first<any>();
+ if(typeof b.password!=='string'||b.password.length>200||!u||!await verifyPassword(b.password,u.hash)){
+ await db().batch([db().prepare('INSERT INTO attempts(key,count,until) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN until<? THEN 1 ELSE count+1 END,until=?').bind(key,Date.now()+900e3,Date.now(),Date.now()+900e3),audit(username||'desconocido','ACCESO FALLIDO','sesión',null,null)]);fail('Usuario o contraseña incorrectos.',401);}
+ await db().batch([db().prepare('DELETE FROM attempts WHERE key=?').bind(key),audit(u.username,'INICIAR SESIÓN','sesión',null,null)]);return sessionResponse(req,u);
+ }
+ const u=await current(req);if(!u)fail('La sesión expiró. Vuelve a ingresar.',401);
+ if(action==='logout'){await db().batch([db().prepare('DELETE FROM sessions WHERE token=?').bind(await digest(cookie(req))),audit(u.username,'CERRAR SESIÓN','sesión',null,null)]);return json({ok:true},200,{'Set-Cookie':'desk_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'});}
+ if(u.must_change&&action!=='password')fail('Debes cambiar tu contraseña temporal.',403);
  if(['print','export'].includes(action)){if(action==='export')requireAdmin(u);await audit(u.username,action==='print'?'IMPRIMIR':'EXPORTAR',clean(b.entity)||'agenda',null,{format:clean(b.format)}).run();return json({ok:true});}
  for(let attempt=0;attempt<8;attempt++){
- const s=await snapshot();let statements:any[]=[],before:any=null,after:any=null,entity='',label='';let extra:any={};
+ const s=await snapshot();const live=await current(req);if(!live)fail('La sesión expiró. Vuelve a ingresar.',401);Object.assign(u,live);if(u.must_change&&action!=='password')fail('Debes cambiar tu contraseña temporal.',403);let statements:any[]=[],before:any=null,after:any=null,entity='',label='';let extra:any={};
  if(action==='booking'){
  before=b.id?s.bookings.find(x=>x.id===b.id):null;
  if(b.id&&!before)fail('Cita no encontrada.',404);
  if(before&&b.expectedUpdatedAt!==before.updatedAt)fail('Otra persona modificó esta cita. Ciérrala y ábrela nuevamente para revisar los cambios.',409);
  if(before&&!elevated(u)&&before.team!==u.team)fail('Solo puedes modificar citas de tu equipo.',403);
  if(before&&!['confirmed','waiting'].includes(before.status))fail('Esta cita ya no admite cambios.',409);
- if(!s.users.some((x:any)=>x.id===b.attendee&&x.active))b.attendee=u.id;const attendee=s.users.find((x:any)=>x.id===b.attendee) as any;
+ const attendee=s.users.find((x:any)=>x.id===b.attendee) as any;
  if(!elevated(u)&&attendee?.team!==u.team)fail('Selecciona una persona de tu equipo.',403);
  if(b.outsideOffice!==undefined&&typeof b.outsideOffice!=='boolean')fail('Indica si la atención es fuera de la oficina.');
  const ids=[...new Set(b.operationIds)] as string[];
@@ -117,6 +114,37 @@ export async function POST(req:Request){try{
  after={id:id(),room:b.room,date:b.date,start:b.start,end:b.end,reason:clean(b.reason,500),createdBy:u.username};statements=[record('block',after)];entity=after.id;label='BLOQUEAR SALA';
  }else if(action==='unblock'){
  requireAdmin(u);before=s.blocks.find(x=>x.id===b.id);if(!before)fail('Bloqueo no encontrado.');statements=[db().prepare('DELETE FROM records WHERE id=? AND kind=?').bind(b.id,'block')];entity=b.id;label='DESBLOQUEAR SALA';
+ }else if(action==='team'){
+ requireAdmin(u);if(!clean(b.name))fail('Indica el nombre del equipo.');before=s.teams.find(x=>x.id===b.id)||null;after={id:before?.id||id(),name:clean(b.name)};statements=[record('team',after)];entity=after.name;label=before?'EDITAR EQUIPO':'CREAR EQUIPO';
+ }else if(action==='deleteTeam'){
+ requireAdmin(u);before=s.teams.find(x=>x.id===b.id);if(!before)fail('Equipo no encontrado.');
+ if(s.users.some(x=>x.team===b.id))fail('El equipo tiene usuarios. Reasígnalos o bórralos primero.');
+ statements=[db().prepare('DELETE FROM records WHERE id=? AND kind=?').bind(b.id,'team')];entity=before.name;label='BORRAR EQUIPO';after=null;
+ }else if(action==='users'){
+ requireAdmin(u);if(!s.teams.some(x=>x.id===b.team))fail('Selecciona un equipo.');const names=clean(b.names,3000).split(/[\n,;]/).map((x:string)=>x.trim().toUpperCase()).filter(Boolean);
+ if(!names.length||names.length>30||new Set(names).size!==names.length||names.some((n:string)=>!/^[A-Z0-9._-]{2,30}$/.test(n)))fail('Usa de 1 a 30 usuarios únicos, de 2 a 30 letras, números, puntos o guiones.');
+ if(s.users.some((x:any)=>names.includes(x.username)))fail('Uno de esos usuarios ya existe.');
+ const credentials=[];const added=[];
+ for(const username of names){const password=token().slice(0,16)+'!aA';const newUser={id:id(),username,name:username,team:b.team,role:'staff'};statements.push(db().prepare('INSERT INTO users(id,username,name,team,role,hash,active,must_change) VALUES(?,?,?,?,?,?,1,1)').bind(newUser.id,username,username,b.team,'staff',await hashPassword(password)));credentials.push({username,password});added.push(newUser);}
+ after=added;entity=b.team;label='CREAR USUARIOS';extra={credentials};
+ }else if(action==='user'){
+ requireAdmin(u);before=s.users.find((x:any)=>x.id===b.id);if(!before)fail('Usuario no encontrado.');
+ if(!s.teams.some(x=>x.id===b.team)||!['staff','admin','ceo'].includes(b.role)||!clean(b.name))fail('Revisa los datos del usuario.');
+ if(before.id===u.id&&(!b.active||b.role!==u.role))fail('No puedes desactivar ni cambiar el rol de tu propia cuenta.');
+ if(before.role==='ceo'&&(!b.active||b.role!=='ceo')&&s.users.filter((x:any)=>x.role==='ceo'&&x.active).length<2)fail('Debe quedar al menos un CEO activo.');
+ after={...before,name:clean(b.name),team:b.team,role:b.role,active:b.active?1:0};statements=[db().prepare('UPDATE users SET name=?,team=?,role=?,active=? WHERE id=?').bind(after.name,after.team,after.role,after.active,b.id),db().prepare('DELETE FROM sessions WHERE user_id=?').bind(b.id)];entity=before.username;label='EDITAR USUARIO';
+ }else if(action==='deleteUser'){
+ requireAdmin(u);before=s.users.find((x:any)=>x.id===b.id);if(!before)fail('Usuario no encontrado.');
+ if(before.id===u.id)fail('No puedes borrar tu propia cuenta.');
+ if(before.role==='ceo'&&s.users.filter((x:any)=>x.role==='ceo'&&x.active).length<2)fail('Debe quedar al menos un CEO activo.');
+ const hasFutureAppointments=s.bookings.some((x:any)=>x.attendee===b.id&&x.date>=new Date().toISOString().slice(0,10));
+ if(hasFutureAppointments)fail('El usuario tiene citas futuras asignadas. Reasígnalas antes de borrarlo.');
+ statements=[db().prepare('DELETE FROM users WHERE id=?').bind(b.id),db().prepare('DELETE FROM sessions WHERE user_id=?').bind(b.id)];entity=before.username;label='BORRAR USUARIO';after=null;
+ }else if(action==='resetPassword'){
+ requireAdmin(u);before=s.users.find((x:any)=>x.id===b.id);if(!before)fail('Usuario no encontrado.');if(before.id===u.id)fail('Utiliza Cambiar mi contraseña.');const password=token().slice(0,16)+'!aA';statements=[db().prepare('UPDATE users SET hash=?,must_change=1 WHERE id=?').bind(await hashPassword(password),b.id),db().prepare('DELETE FROM sessions WHERE user_id=?').bind(b.id)];entity=before.username;label='RESTABLECER CONTRASEÑA';after={mustChange:true};before=null;extra={credentials:[{username:entity,password}]};
+ }else if(action==='password'){
+ if(typeof b.password!=='string'||b.password.length<12||b.password.length>200||typeof b.current!=='string'||!await verifyPassword(b.current,u.hash))fail('Revisa tu contraseña actual; la nueva debe tener al menos 12 caracteres.');
+ statements=[db().prepare('UPDATE users SET hash=?,must_change=0 WHERE id=?').bind(await hashPassword(b.password),u.id),db().prepare('DELETE FROM sessions WHERE user_id=? AND token<>?').bind(u.id,await digest(cookie(req)))];entity=u.username;label='CAMBIAR CONTRASEÑA';after={changed:true};
  }else if(action==='operation'){
  requireAdmin(u);before=s.operations.find(x=>x.id===b.id)||null;if(!clean(b.name)||!clean(b.matter))fail('Indica operación y materia.');after={id:before?.id||id(),name:clean(b.name),matter:clean(b.matter),active:b.active!==false};statements=[record('operation',after)];entity=after.id;label=before?'EDITAR CATÁLOGO':'AGREGAR OPERACIÓN';
  }else if(action==='settings'){

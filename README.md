@@ -2,14 +2,6 @@
 
 Aplicación de gestión de agenda, salas y atención a clientes del despacho. Este repositorio contiene el código fuente de la aplicación, scripts de administración y documentación técnica de la implementación.
 
-## Acceso (sin login)
-
-La aplicación funciona **sin pantalla de acceso**: al abrirla se entra directamente a la agenda. Existe un único usuario administrador, `ADMIN` con contraseña `admin`, que se crea automáticamente la primera vez que se usa la base de datos (también en bases existentes). Todas las acciones se registran en la auditoría a nombre de `ADMIN`.
-
-Se eliminaron el código de instalación, el login/logout, el cambio de contraseña y la gestión de equipos y usuarios. Se conservan las funciones de agenda: citas (en oficina y fuera), lista de espera, bloqueo de salas, vista CEO, métricas, exportación, catálogo, configuración del horario y auditoría. Las secciones de más abajo que mencionan login, roles o `setup-code` corresponden a la versión anterior.
-
-> Como no hay autenticación, cualquier persona que alcance la URL puede usar la agenda: publícala solo en la red interna.
-
 ## Estructura del Repositorio
 
 La arquitectura del proyecto está organizada en las siguientes carpetas principales para brindar claridad:

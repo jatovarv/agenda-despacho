@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
-import {mkdtempSync,cpSync} from 'node:fs';
+import {mkdtempSync,readFileSync,existsSync,cpSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 const folder=mkdtempSync(join(tmpdir(),'agenda-local-db-'));process.env.DATA_DIR=folder;
-const {openDatabase,backupDatabase}=await import('../src/db/sqlite.mjs');
+const {openDatabase,setupCode,validSetupCode,backupDatabase,databasePath}=await import('../src/db/sqlite.mjs');
 const db=openDatabase();assert.equal(db.prepare('SELECT count(*) n FROM _local_migrations').get().n,1);
 assert.equal(openDatabase(),db);
+assert.equal(validSetupCode('invalid'),false);assert.equal(validSetupCode(setupCode()),true);
+assert.equal(readFileSync(join(folder,'.setup-code'),'utf8'),setupCode());
 db.prepare('INSERT INTO records(id,kind,data) VALUES(?,?,?)').run('persistence-test','team',JSON.stringify({name:'Equipo persistente'}));
 try{db.exec('BEGIN IMMEDIATE');db.prepare('INSERT INTO records VALUES(?,?,?)').run('must-rollback','team','{}');db.prepare('INSERT INTO guard VALUES(?,?)').run('bad',0);db.exec('COMMIT');assert.fail('Debió fallar');}catch(e){db.exec('ROLLBACK');assert.match(e.message,/valid_mutation/);}
 assert.equal(db.prepare('SELECT * FROM records WHERE id=?').get('must-rollback'),undefined);
@@ -16,7 +18,7 @@ const copy=new DatabaseSync(backupPath,{readOnly:true});assert.equal(copy.prepar
 await assert.rejects(backupDatabase(backupPath),/ya existe/);
 const child=spawnSync(process.execPath,['--input-type=module','-e',"import {openDatabase} from './src/db/sqlite.mjs';const d=openDatabase();if(!d.prepare(\"SELECT id FROM records WHERE id='persistence-test'\").get())process.exit(1);console.log('persisted');"],{cwd:resolve('.'),env:process.env,encoding:'utf8'});assert.equal(child.status,0,child.stderr);assert.match(child.stdout,/persisted/);
 const restorePath=join(folder,'restored');cpSync(backupPath,restorePath);const restored=new DatabaseSync(restorePath);assert.equal(restored.prepare('PRAGMA integrity_check').get().integrity_check,'ok');restored.close();
-console.log('PASS: migración automática, rollback, respaldo, integridad y persistencia entre procesos.');
+console.log('PASS: migración automática, código inicial, rollback, respaldo, integridad y persistencia entre procesos.');
 const restoreDir=join(folder,'restore-check');
 const restore=spawnSync(process.execPath,['scripts/restore.mjs',backupPath],{cwd:resolve('.'),env:{...process.env,DATA_DIR:restoreDir},encoding:'utf8'});
 assert.equal(restore.status,0,restore.stderr);
